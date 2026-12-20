@@ -6,92 +6,101 @@ on:
     branches:
       - main
     paths:
-      - '.github/workflows/build.yml'
-      - 'config.seed'
-      - 'diy.sh'
+      - ".github/workflows/build.yml"
+      - ".config"
+      - "diy.sh"
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-22.04
-
     env:
       REPO_URL: https://github.com/coolsnowwolf/lede.git
       REPO_BRANCH: master
-      KERNEL_VERSION: "5.15"
 
     steps:
-      - name: Checkout build repo
+      - name: Checkout build repository
         uses: actions/checkout@v4
 
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/lib/jvm /usr/local/share/boost /usr/local/share/powershell
-          sudo swapoff -a || true
-          sudo rm -f /swapfile
-          df -h
-
-      - name: Install dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
-            gettext git libncurses-dev libssl-dev python3-distutils python3-setuptools \
+            gettext git libncurses-dev libssl-dev python3-setuptools \
             rsync swig unzip zlib1g-dev file wget liblzma-dev \
             ccache ninja-build subversion asciidoc binutils bzip2 \
-            libelf-dev libncurses5-dev libglib2.0-dev xmlto qemu-utils upx \
+            libelf-dev libglib2.0-dev xmlto qemu-utils \
             libboost-dev libpam0g-dev xsltproc
 
       - name: Clone OpenWrt source
         run: |
-          git clone --depth 1 "$REPO_URL" -b "$REPO_BRANCH" openwrt
+          git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" openwrt
 
-      # 先更新/安装 feeds，单独成 step，失败时能精确定位
-      - name: Update feeds
+      - name: Add packages and update feeds
         run: |
           cd openwrt
+
+          # SSR Plus+ and its dependencies
+          printf '%s\n' \
+            'src-git helloworld https://github.com/fw876/helloworld.git' \
+            >> feeds.conf.default
+
           ./scripts/feeds update -a
-          ./scripts/feeds install -a || true   # 容忍个别包安装告警的非0退出
+          ./scripts/feeds install -a
 
-      # 再放 config.seed（feeds 之后就不会被覆盖）
-      - name: Apply config.seed
+          # MosDNS v5 and its geodata package, as recommended for non-official source
+          rm -rf package/mosdns package/v2ray-geodata
+          find package -type f -name Makefile \
+            | grep -E '/(mosdns|v2ray-geodata)/' \
+            | xargs -r rm -f
+
+          git clone --depth 1 --branch v5 \
+            https://github.com/sbwml/luci-app-mosdns.git package/mosdns
+          git clone --depth 1 \
+            https://github.com/sbwml/v2ray-geodata.git package/v2ray-geodata
+
+      - name: Apply build configuration
         run: |
           cd openwrt
-          cp -f ../config.seed .config
+          cp ../.config .config
+          make defconfig
 
-      # diy.sh 在 defconfig 之前跑，让它写入的主题/地址配置被一并纳入
-      - name: Run diy.sh
+      - name: Apply defaults
         run: |
           cd openwrt
-          chmod +x ../diy.sh
-          bash ../diy.sh
+          if [ -f ../diy.sh ]; then
+            bash ../diy.sh
+          fi
 
-      # 最后统一 defconfig，自动补全依赖
-      - name: Make defconfig
+      - name: Resolve configuration
         run: |
           cd openwrt
           make defconfig
+          grep -E \
+            'CONFIG_TARGET_x86_64|CONFIG_PACKAGE_(luci-app-mosdns|luci-app-ssr-plus|luci-theme-argon|kmod-igc)' \
+            .config || true
 
       - name: Download sources
         run: |
           cd openwrt
-          make 内部工具 -j$(nproc) || make 内部工具 -j1
+          make download -j"$(nproc)" || make download -j1
 
       - name: Build firmware
         run: |
           cd openwrt
-          make -j$(nproc) || make -j1 V=s
+          make -j"$(nproc)" V=s
 
-      - name: Upload firmware
+      - name: Upload firmware and resolved config
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: openwrt-x86_64
+          name: openwrt-x86-64-n5105
+          if-no-files-found: warn
           path: |
-            openwrt/bin/targets/x86/64/*.img.gz
-            openwrt/bin/targets/x86/64/*.img
-            openwrt/bin/targets/x86/64/*.ext4*
+            openwrt/bin/targets/x86/64/
             openwrt/.config
-
 
 
